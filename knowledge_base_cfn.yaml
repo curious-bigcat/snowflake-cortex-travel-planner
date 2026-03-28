@@ -1,0 +1,234 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Bedrock Knowledge Base for Travel Planner - S3 data source with traveler reviews
+  from TripAdvisor and travel websites for APAC destinations.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: travel-planner
+    Description: Project name prefix for resource naming
+
+  EmbeddingModelArn:
+    Type: String
+    Default: arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v2:0
+    Description: ARN of the embedding model for vectorization
+
+Resources:
+  # S3 Bucket for travel review documents
+  TravelReviewsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-travel-reviews-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # IAM Role for Bedrock Knowledge Base
+  KnowledgeBaseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-kb-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: KnowledgeBasePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # S3 access for data source
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt TravelReviewsBucket.Arn
+                  - !Sub '${TravelReviewsBucket.Arn}/*'
+              # Bedrock model access for embeddings
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource:
+                  - !Ref EmbeddingModelArn
+              # OpenSearch Serverless access
+              - Effect: Allow
+                Action:
+                  - aoss:APIAccessAll
+                Resource: '*'
+
+  # OpenSearch Serverless Collection for vector store
+  VectorCollection:
+    Type: AWS::OpenSearchServerless::Collection
+    DependsOn:
+      - VectorSecurityPolicy
+      - VectorNetworkPolicy
+      - VectorDataAccessPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-vectors'
+      Description: Vector store for travel reviews knowledge base
+      Type: VECTORSEARCH
+
+  # OpenSearch Serverless encryption policy
+  VectorSecurityPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-enc-policy'
+      Type: encryption
+      Policy: !Sub >-
+        {
+          "Rules": [
+            {
+              "ResourceType": "collection",
+              "Resource": ["collection/${ProjectName}-vectors"]
+            }
+          ],
+          "AWSOwnedKey": true
+        }
+
+  # OpenSearch Serverless network policy
+  VectorNetworkPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-net-policy'
+      Type: network
+      Policy: !Sub >-
+        [
+          {
+            "Rules": [
+              {
+                "ResourceType": "collection",
+                "Resource": ["collection/${ProjectName}-vectors"]
+              },
+              {
+                "ResourceType": "dashboard",
+                "Resource": ["collection/${ProjectName}-vectors"]
+              }
+            ],
+            "AllowFromPublic": true
+          }
+        ]
+
+  # OpenSearch Serverless data access policy
+  VectorDataAccessPolicy:
+    Type: AWS::OpenSearchServerless::AccessPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-data-policy'
+      Type: data
+      Policy: !Sub >-
+        [
+          {
+            "Rules": [
+              {
+                "ResourceType": "index",
+                "Resource": ["index/${ProjectName}-vectors/*"],
+                "Permission": [
+                  "aoss:CreateIndex",
+                  "aoss:DeleteIndex",
+                  "aoss:UpdateIndex",
+                  "aoss:DescribeIndex",
+                  "aoss:ReadDocument",
+                  "aoss:WriteDocument"
+                ]
+              },
+              {
+                "ResourceType": "collection",
+                "Resource": ["collection/${ProjectName}-vectors"],
+                "Permission": [
+                  "aoss:CreateCollectionItems",
+                  "aoss:DeleteCollectionItems",
+                  "aoss:UpdateCollectionItems",
+                  "aoss:DescribeCollectionItems"
+                ]
+              }
+            ],
+            "Principal": [
+              "${KnowledgeBaseRole.Arn}"
+            ]
+          }
+        ]
+
+Outputs:
+  TravelReviewsBucketName:
+    Value: !Ref TravelReviewsBucket
+    Description: S3 bucket name for uploading travel review documents
+
+  TravelReviewsBucketArn:
+    Value: !GetAtt TravelReviewsBucket.Arn
+    Description: S3 bucket ARN
+
+  KnowledgeBaseRoleArn:
+    Value: !GetAtt KnowledgeBaseRole.Arn
+    Description: IAM role ARN for the Knowledge Base
+
+  VectorCollectionArn:
+    Value: !GetAtt VectorCollection.Arn
+    Description: OpenSearch Serverless collection ARN
+
+  # Note: After deploying this stack, create the Bedrock Knowledge Base
+  # via the AWS Console or CLI:
+  #
+  # aws bedrock-agent create-knowledge-base \
+  #   --name "travel-planner-reviews-kb" \
+  #   --description "Traveler reviews and ratings for APAC destinations" \
+  #   --role-arn <KnowledgeBaseRoleArn> \
+  #   --knowledge-base-configuration '{
+  #     "type": "VECTOR",
+  #     "vectorKnowledgeBaseConfiguration": {
+  #       "embeddingModelArn": "arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v2:0"
+  #     }
+  #   }' \
+  #   --storage-configuration '{
+  #     "type": "OPENSEARCH_SERVERLESS",
+  #     "opensearchServerlessConfiguration": {
+  #       "collectionArn": "<VectorCollectionArn>",
+  #       "vectorIndexName": "travel-reviews-index",
+  #       "fieldMapping": {
+  #         "vectorField": "bedrock-knowledge-base-default-vector",
+  #         "textField": "AMAZON_BEDROCK_TEXT_CHUNK",
+  #         "metadataField": "AMAZON_BEDROCK_METADATA"
+  #       }
+  #     }
+  #   }'
+  #
+  # Then create a data source:
+  # aws bedrock-agent create-data-source \
+  #   --name "travel-reviews-s3" \
+  #   --knowledge-base-id <KB_ID> \
+  #   --data-source-configuration '{
+  #     "s3Configuration": {
+  #       "bucketArn": "<TravelReviewsBucketArn>",
+  #       "inclusionPrefixes": ["reviews/"]
+  #     },
+  #     "type": "S3"
+  #   }' \
+  #   --vector-ingestion-configuration '{
+  #     "chunkingConfiguration": {
+  #       "chunkingStrategy": "FIXED_SIZE",
+  #       "fixedSizeChunkingConfiguration": {
+  #         "maxTokens": 512,
+  #         "overlapPercentage": 15
+  #       }
+  #     }
+  #   }'
+  #
+  # Finally sync:
+  # aws bedrock-agent start-ingestion-job \
+  #   --knowledge-base-id <KB_ID> \
+  #   --data-source-id <DS_ID>

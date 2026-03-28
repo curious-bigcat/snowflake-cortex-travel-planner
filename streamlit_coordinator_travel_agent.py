@@ -2,11 +2,11 @@
 Streamlit UI for the Travel Planner demo.
 
 This file is intentionally kept thin: all heavy lifting (Cortex Agent calls,
-Wikipedia lookups, summarisation) is done in `travel_agent.py` via Bedrock
-AgentCore. Here we:
+Bedrock KB retrieval, Wikipedia lookups) is done in `travel_agent.py` via
+Bedrock AgentCore. Here we:
 - Collect a free-form travel prompt.
 - Invoke the AgentCore runtime.
-- Render the returned trip plan, structured tables, and wiki destination info.
+- Render the returned trip plan and metadata.
 """
 
 import os, json, streamlit as st
@@ -26,18 +26,21 @@ st.markdown(
       .wrap{border:1px solid var(--line);border-radius:16px;padding:16px;background:#fff;box-shadow:0 8px 28px rgba(2,6,23,.06)}
       .title{display:flex;gap:10px;align-items:center;font:800 1.6rem system-ui;color:var(--brand)}
       .badge{display:inline-flex;gap:6px;align-items:center;font:700 .7rem system-ui;color:#1d4ed8;background:#eef2ff;border:1px solid #dbeafe;border-radius:999px;padding:2px 8px}
+      .src-badge{display:inline-flex;gap:4px;align-items:center;font:600 .65rem system-ui;border-radius:999px;padding:2px 8px;margin:2px}
+      .src-sf{color:#1565c0;background:#e3f2fd;border:1px solid #bbdefb}
+      .src-kb{color:#e65100;background:#fff3e0;border:1px solid #ffcc80}
+      .src-wiki{color:#2e7d32;background:#e8f5e9;border:1px solid #a5d6a7}
       .card{border:1px solid var(--line);border-radius:14px;padding:14px;background:#fff;box-shadow:0 6px 20px rgba(15,23,42,.06);margin:8px 0}
       .card h4{margin:0 0 6px;font:800 1.05rem system-ui;color:#1f5fbf}
       .muted{color:var(--muted)}
       .foot{margin-top:22px;color:#9aa3ad;font-size:.95rem;text-align:center;border-top:1px dashed var(--line);padding-top:10px}
-      .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
     </style>
     """,
     unsafe_allow_html=True,
 )
 
 # ======================
-# Sidebar (Region / ARN / Mode)
+# Sidebar (Region / ARN)
 # ======================
 st.sidebar.title("Settings")
 
@@ -51,7 +54,6 @@ REGION = get_region()
 
 def get_agentcore_client(region_name=None):
     region = region_name or REGION
-    # Increase Bedrock AgentCore timeouts so long-running trip plans don't hit client read timeouts.
     read_t = int(os.environ.get("AGENTCORE_READ_TIMEOUT", "300"))
     conn_t = int(os.environ.get("AGENTCORE_CONNECT_TIMEOUT", "10"))
     cfg = Config(read_timeout=read_t, connect_timeout=conn_t)
@@ -73,7 +75,12 @@ st.markdown(
       <div class="title">Travel Planner
         <span class="badge">AI Assistant</span>
       </div>
-      <div class="kicker muted">One prompt → flights, hotels & a day-wise plan.</div>
+      <div class="kicker muted">One prompt &rarr; flights, hotels, reviews &amp; a day-wise plan.</div>
+      <div style="margin-top:6px">
+        <span class="src-badge src-sf">Snowflake Cortex</span>
+        <span class="src-badge src-kb">Traveler Reviews KB</span>
+        <span class="src-badge src-wiki">Wikipedia</span>
+      </div>
     </div>
     """,
     unsafe_allow_html=True,
@@ -85,7 +92,7 @@ st.markdown(
 with st.form("planner"):
     prompt = st.text_area(
         "Where do you want to go?",
-        "I want to go from Delhi to Pune for 3 nights, need a hotel with breakfast, and a sightseeing plan",
+        "Plan a 5-day trip from Delhi to Tokyo with hotels, flights, and sightseeing",
         height=110
     )
     submitted = st.form_submit_button("Plan My Trip")
@@ -96,10 +103,7 @@ with st.form("planner"):
 card = lambda t, h: st.markdown(f"<div class='card'><h4>{t}</h4>{h}</div>", unsafe_allow_html=True)
 
 def parse_event_stream(lines_iter):
-    """
-    Minimal event-stream helper: assumes backend eventually emits one JSON object as `data: ...`.
-    Uses tolerant UTF-8 decoding to avoid crashes on partial multibyte sequences.
-    """
+    """Minimal event-stream helper for AgentCore responses."""
     chunks = []
     for raw in lines_iter:
         if not raw:
@@ -107,7 +111,6 @@ def parse_event_stream(lines_iter):
         try:
             line = raw.decode("utf-8", errors="ignore")
         except Exception:
-            # Fallback: best-effort decode
             line = str(raw)
         if line.startswith("data: "):
             chunks.append(line[6:])
@@ -126,7 +129,7 @@ if submitted:
         st.error("Agent ARN is required to invoke the agent. Please provide it in the sidebar.")
     else:
         try:
-            with st.spinner("Planning your trip…"):
+            with st.spinner("Planning your trip (querying Snowflake, reviews KB, and Wikipedia)..."):
                 client = get_agentcore_client(REGION)
                 payload = json.dumps({"prompt": prompt}).encode()
                 response = client.invoke_agent_runtime(
@@ -147,93 +150,47 @@ if submitted:
         except Exception as e:
             st.error(f"Request failed: {e}")
 
-if submitted and raw is not None:
-    with st.expander("Debug: Backend Response", expanded=False):
-        st.write("Session ID:", st.session_state.runtime_session_id)
-        st.write("Agent ARN:", agent_arn)
-        st.write("Raw Response:", raw)
-        if data: st.json(data)
-
-st.markdown(
-    "<div class='foot'>© 2025 Travel Planner AI — Powered by AWS Bedrock AgentCore, AWS Strands, Snowflake Data Cloud & Cortex AI</div>",
-    unsafe_allow_html=True,
-)
-
 # ======================
-# Main Display: Wikipedia info, trip plan, and raw context
+# Main Display: trip plan and metadata
 # ======================
 if data:
     best = data.get("best_trip_recommendation")
     raw_context = data.get("raw_context")
+    error = data.get("error")
 
-    # Wikipedia destination info first, to give rich context before raw JSON.
-    if isinstance(raw_context, dict):
-        wiki_info = raw_context.get("wiki_destination_info")
-        if isinstance(wiki_info, dict):
-            summaries = wiki_info.get("summaries") or []
-            travel_summary = wiki_info.get("travel_summary") or ""
-            if summaries or travel_summary:
-                with st.expander("Destination Info (Wikipedia)", expanded=True):
-                    # High-level traveller-focused summary from Claude (if available)
-                    if isinstance(travel_summary, str) and travel_summary.strip():
-                        st.markdown("#### Travel Highlights")
-                        st.markdown(travel_summary)
-                        st.markdown("---")
-
-                    # Per-destination rich cards
-                    for s in summaries:
-                        if not isinstance(s, dict):
-                            continue
-                        title = s.get("title") or "Destination"
-                        extract = s.get("extract") or ""
-                        page_url = s.get("page_url")
-                        thumb = s.get("thumbnail")
-                        images = s.get("images") or []
-                        desc = s.get("description")
-
-                        st.markdown(f"### {title}")
-                        # Show primary thumbnail if available
-                        if thumb:
-                            st.image(thumb, width=260)
-                        # Show any additional images (e.g., original image) for richer visuals
-                        for img in images:
-                            if img and img != thumb:
-                                st.image(img, width=260)
-                        if desc:
-                            st.markdown(f"**Short description:** {desc}")
-                        if extract:
-                            st.markdown(f"**Overview:** {extract}")
-                        if page_url:
-                            st.markdown(f"[Open on Wikipedia]({page_url})")
-                        st.markdown("---")
+    if error:
+        st.error(f"Agent error: {error}")
 
     if best:
-        card("Travel Plan", f"<div class='mono' style='white-space:pre-wrap'>{best}</div>")
-    if raw_context:
-        with st.expander("Raw Context (from agent)", expanded=False):
-            st.json(raw_context)
+        st.markdown("### Your Travel Plan")
+        st.markdown(best)
 
-        # Additionally, try to surface any structured tables the Cortex Agent returned
-        # (e.g. flights and hotels) in a friendlier format, similar to the Snowflake UI.
-        cortex_resp = raw_context.get("cortex_agent_response")
-        if isinstance(cortex_resp, dict):
-            for item in cortex_resp.get("content", []):
-                if not isinstance(item, dict):
-                    continue
-                if item.get("type") != "table":
-                    continue
-                table_block = item.get("table") or {}
-                title = table_block.get("title") or "Details"
-                rs = table_block.get("result_set") or {}
-                meta = (rs.get("resultSetMetaData") or {})
-                row_type = meta.get("rowType") or []
-                # Column names come from rowType metadata
-                columns = [col.get("name", f"col_{i}") for i, col in enumerate(row_type)]
-                rows = rs.get("data") or []
-                if not columns or not rows:
-                    continue
-                # Map each row to a dict for nicer display; limit to first N rows for readability
-                max_rows = 30
-                row_dicts = [dict(zip(columns, r)) for r in rows[:max_rows]]
-                with st.expander(f"Details: {title}", expanded=False):
-                    st.table(row_dicts)
+    # Show data sources used
+    if isinstance(raw_context, dict):
+        sources = raw_context.get("sources")
+        if isinstance(sources, list) and sources:
+            source_labels = {
+                "snowflake_cortex_agent": ("Snowflake Cortex Agent", "src-sf"),
+                "bedrock_knowledge_base": ("Traveler Reviews KB", "src-kb"),
+                "wikipedia": ("Wikipedia", "src-wiki"),
+            }
+            badges = ""
+            for s in sources:
+                label, cls = source_labels.get(s, (s, "src-sf"))
+                badges += f'<span class="src-badge {cls}">{label}</span>'
+            st.markdown(f"<div style='margin:8px 0'><strong>Sources used:</strong> {badges}</div>", unsafe_allow_html=True)
+
+    # Debug expander
+    if raw is not None:
+        with st.expander("Debug: Backend Response", expanded=False):
+            st.write("Session ID:", st.session_state.runtime_session_id)
+            st.write("Agent ARN:", agent_arn)
+            if raw_context:
+                st.json(raw_context)
+            else:
+                st.write("Raw:", raw)
+
+st.markdown(
+    "<div class='foot'>&copy; 2025 Travel Planner AI &mdash; Powered by AWS Bedrock AgentCore, Strands Agents, Snowflake Cortex AI &amp; Bedrock Knowledge Bases</div>",
+    unsafe_allow_html=True,
+)

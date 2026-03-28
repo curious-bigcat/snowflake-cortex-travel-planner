@@ -3,8 +3,8 @@ __pycache__/
 *.pyc
 *.pyo
 *.log
+.DS_Store
 
 # Local secrets (do not commit real credentials)
 agentcore_secrets.json
-
-
+.env

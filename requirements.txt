@@ -1,9 +1,9 @@
 strands-agents
+strands-agents-tools
 bedrock-agentcore
+bedrock-agentcore-starter-toolkit
 snowflake-connector-python
 python-dotenv
-snowflake-core
-snowflake-snowpark-python
 fastapi
 boto3
-google-search-results
+requests

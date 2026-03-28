@@ -1,51 +1,36 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Minimal prerequisites for Bedrock AgentCore Travel Planner (IAM role, ECR, and Secrets Manager)
+Description: >
+  Prerequisites for Bedrock AgentCore Travel Planner
+  (IAM role, ECR, Secrets Manager, Knowledge Base permissions)
 
 Parameters:
   ModelId:
     Type: String
+    Default: us.anthropic.claude-sonnet-4-20250514-v1:0
     Description: Claude model ID for Bedrock
   SnowflakeAccount:
     Type: String
-    Description: Snowflake account identifier
-  SnowflakeUser:
-    Type: String
-    Description: Snowflake username
-  SnowflakePassword:
-    Type: String
-    NoEcho: true
-    Description: Snowflake password (hidden)
+    Description: Snowflake account identifier (e.g., sfseapac-bsuresh)
   SnowflakeDatabase:
     Type: String
+    Default: TRAVEL_DB
     Description: Snowflake database name
   SnowflakeSchema:
     Type: String
+    Default: PUBLIC
     Description: Snowflake schema name
-  SnowflakeWarehouse:
+  CortexAgentName:
     Type: String
-    Description: Snowflake warehouse name
-  CortexAnalystUrl:
-    Type: String
-    Description: Cortex Analyst API URL
-  SemanticModelFile:
-    Type: String
-    Description: Path to flight semantic model file
-  HotelSemanticModelFile:
-    Type: String
-    Description: Path to hotel semantic model file
-  CortexSearchDatabase:
-    Type: String
-    Description: Cortex search database
-  CortexSearchSchema:
-    Type: String
-    Description: Cortex search schema
-  CortexSearchService:
-    Type: String
-    Description: Cortex search service
+    Default: TRAVEL_AGENT
+    Description: Name of the Cortex Agent in Snowflake
   SnowflakeAuthToken:
     Type: String
     NoEcho: true
-    Description: Snowflake auth token (hidden)
+    Description: Snowflake programmatic access token
+  KnowledgeBaseId:
+    Type: String
+    Default: ''
+    Description: Bedrock Knowledge Base ID for traveler reviews (set after KB creation)
 
 Resources:
   AgentCoreExecutionRole:
@@ -66,6 +51,7 @@ Resources:
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
+              # ECR access for container images
               - Effect: Allow
                 Action:
                   - ecr:GetAuthorizationToken
@@ -77,40 +63,59 @@ Resources:
                   - ecr:UploadLayerPart
                   - ecr:CompleteLayerUpload
                   - ecr:CreateRepository
-                  - logs:*
-                  - bedrock:*
+                Resource: '*'
+              # CloudWatch logs
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+              # Bedrock model invocation + AgentCore
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                  - bedrock-agentcore:*
+                Resource: '*'
+              # Bedrock Knowledge Base retrieval
+              - Effect: Allow
+                Action:
+                  - bedrock:Retrieve
+                  - bedrock:RetrieveAndGenerate
+                Resource: '*'
+              # S3 access (for KB data source)
+              - Effect: Allow
+                Action:
                   - s3:GetObject
                   - s3:PutObject
                   - s3:ListBucket
+                Resource: '*'
+              # Secrets Manager
+              - Effect: Allow
+                Action:
                   - secretsmanager:GetSecretValue
-                Resource: "*"
+                Resource: '*'
 
   AgentECRRepository:
     Type: AWS::ECR::Repository
     Properties:
-      RepositoryName: bedrock-agentcore-my_new_travel_agent
+      RepositoryName: bedrock-agentcore-travel_agent
 
   AgentCoreSecret:
     Type: AWS::SecretsManager::Secret
     Properties:
       Name: agentcore/travelplanner/credentials
-      Description: Secrets for Bedrock AgentCore Travel Planner (Snowflake, API keys, etc.)
+      Description: Secrets for Bedrock AgentCore Travel Planner (Snowflake + KB config)
       SecretString: !Sub |
         {
           "MODEL_ID": "${ModelId}",
           "SNOWFLAKE_ACCOUNT": "${SnowflakeAccount}",
-          "SNOWFLAKE_USER": "${SnowflakeUser}",
-          "SNOWFLAKE_PASSWORD": "${SnowflakePassword}",
           "SNOWFLAKE_DATABASE": "${SnowflakeDatabase}",
           "SNOWFLAKE_SCHEMA": "${SnowflakeSchema}",
-          "SNOWFLAKE_WAREHOUSE": "${SnowflakeWarehouse}",
-          "CORTEX_ANALYST_URL": "${CortexAnalystUrl}",
-          "SEMANTIC_MODEL_FILE": "${SemanticModelFile}",
-          "HOTEL_SEMANTIC_MODEL_FILE": "${HotelSemanticModelFile}",
-          "CORTEX_SEARCH_DATABASE": "${CortexSearchDatabase}",
-          "CORTEX_SEARCH_SCHEMA": "${CortexSearchSchema}",
-          "CORTEX_SEARCH_SERVICE": "${CortexSearchService}",
-          "SNOWFLAKE_AUTH_TOKEN": "${SnowflakeAuthToken}"
+          "CORTEX_AGENT_NAME": "${CortexAgentName}",
+          "SNOWFLAKE_AUTH_TOKEN": "${SnowflakeAuthToken}",
+          "KNOWLEDGE_BASE_ID": "${KnowledgeBaseId}"
         }
 
 Outputs:
